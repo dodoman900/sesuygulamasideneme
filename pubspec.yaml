@@ -37,6 +37,12 @@ dependencies:
   shared_preferences: ^2.3.2
   win32_registry: ^1.1.2   # sadece Windows'ta auto-start için
 
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.2.2
+
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
