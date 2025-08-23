@@ -1,0 +1,3 @@
+ dosya asistan tarafından oluşturuldu.
+Tarih: 2025-08-23
+Amaç: Oluşturma/silme testi.
