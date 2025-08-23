@@ -13,7 +13,7 @@ analyzer:
 
 linter:
   rules:
-    # Yeni başlayanın elini rahatlatacak birkaç örnek:
     avoid_print: false
     prefer_const_constructors: false
+    unnecessary_this: false
     unnecessary_this: false

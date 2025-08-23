@@ -118,11 +118,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../native/audioengine/audioengine.cpp")
     ${CMAKE_CURRENT_SOURCE_DIR}/../native/audioengine
     ${CMAKE_CURRENT_SOURCE_DIR}/../native/audioengine/third_party
   )
-  # MinGW/MSC uyumu
   if(MSVC)
     target_compile_options(audioengine PRIVATE /EHsc)
   endif()
 else()
   message(WARNING "Native audioengine source not found; skipping audioengine shared library. Expected: ${CMAKE_CURRENT_SOURCE_DIR}/../native/audioengine/audioengine.cpp")
 endif()
+# Miniaudio tek header; extra link yok.
 # Miniaudio tek header; extra link yok.
