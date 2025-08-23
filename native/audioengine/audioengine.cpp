@@ -7,7 +7,7 @@
 #include <mutex>
 #include <string>
 #include <atomic>
-#include <cmath>
+#include <cstring>
 #include "dsp.hpp"
 #include "audioengine.h"
 
@@ -19,9 +19,10 @@ static int g_deviceIndex = -1;
 
 struct EQBand { float f=32, g=0, q=1; Biquad biq; };
 static std::vector<EQBand> g_eq(10);
+
 static float g_stereoWidth = 0.f;
 static SimpleReverb g_reverb;
-static bool  g_nrEnabled=false; static float g_nrStrength=0.3f; // (placeholder hızlı)
+static MultiBandNR  g_nr;
 static bool  g_excEnabled=false; static float g_excAmt=0.2f;
 static int   g_over=1;
 static Dither g_dither;
@@ -35,66 +36,48 @@ static void rebuild_filters(int fsEff){
 static void data_cb(ma_device* dev, void* out, const void* in, ma_uint32 frameCount)
 {
   float* outF = (float*)out;
-  const float* inF = (const float*)in;
+  const int ch = dev->playback.channels;
+  // sıfırla
+  std::memset(outF, 0, sizeof(float)*frameCount*ch);
+
   std::lock_guard<std::mutex> lk(g_mtx);
 
-  // giriş yoksa sıfırla
-  for (ma_uint32 i=0;i<frameCount*dev->playback.channels;i++) outF[i]=0.f;
+  const int fs = dev->sampleRate;
+  const int over = (g_power==1 ? 1 : g_over);     // Class H → oversample kapalı
+  const int nEff = frameCount * over;
 
-  int fs = dev->sampleRate;
-  int over = g_power==1 ? 1 : g_over;
-  int fsEff = fs*over;
-
-  // Oversample buffer
-  std::vector<float> bufL(frameCount*over), bufR(frameCount*over);
-
-  // Up-sample (lineer)
-  auto up = [&](const float* src, std::vector<float>& dst){
-    for (ma_uint32 i=0;i<frameCount;i++){
-      ma_uint32 nextIdx = (i + 1 < frameCount) ? (i + 1) : (frameCount - 1);
-      float x0 = src[i];
-      float x1 = src[nextIdx];
-      for (int k=0;k<over;k++){
-        float t = (float)k/(float)over;
-        dst[i*over+k] = x0*(1.f-t)+x1*t;
-      }
-    }
-  };
-
-  // input: out-of-scope (loopback yoksa null geliyor) – biz sessizden çalışıyoruz
-  const float* inL = inF ? inF+0 : nullptr;
-  const float* inR = inF ? inF+1 : nullptr;
-
-  // eğer giriş yoksa sessiz
-  std::vector<float> dryL(frameCount,0.f), dryR(frameCount,0.f);
-  if(inF) {
-    for (ma_uint32 i=0;i<frameCount;i++){
-      dryL[i] = inF[i*dev->capture.channels + 0];
-      dryR[i] = dev->capture.channels>1 ? inF[i*dev->capture.channels + 1] : dryL[i];
-    }
-  }
-
-  up(dryL.data(), bufL); up(dryR.data(), bufR);
-
-  // EQ
-  for (size_t i=0;i<bufL.size(); i++){
-    float L = bufL[i], R = bufR[i];
-    for(auto& b : g_eq) b.biq.process(L,R);
-    // Exciter
-    if(g_excEnabled) exciter(L,R, g_excAmt);
-    // Stereo width
-  stereo_width(L,R, g_stereoWidth);
-    // Reverb
-    if(g_reverb.mix>0.001f) g_reverb.process(L,R);
-    bufL[i]=L; bufR[i]=R;
-  }
-
-  // Downsample & dither
+  // upsample (lineer)
+  static std::vector<float> upL, upR;
+  upL.resize(nEff); upR.resize(nEff);
   for (ma_uint32 i=0;i<frameCount;i++){
-    float L = bufL[i*over], R=bufR[i*over];
-    if(g_dither.dither) g_dither.process(L,R);
-    outF[i*dev->playback.channels + 0] = L;
-    if (dev->playback.channels>1) outF[i*dev->playback.channels + 1] = R;
+    float xL=0, xR=0; // girişten değil, sadece çıkış zinciri (dahili player yok)
+    // varsa capture’ı mikslemek için burayı açarsın
+    float x0L=xL, x1L=xL;
+    float x0R=xR, x1R=xR;
+    for (int k=0;k<over;k++){
+      float t = (float)k/(float)over;
+      upL[i*over+k] = x0L*(1.f-t) + x1L*t;
+      upR[i*over+k] = x0R*(1.f-t) + x1R*t;
+    }
+  }
+
+  // işleme
+  for (int i=0;i<nEff; ++i){
+    float L = upL[i], R = upR[i];
+    for(auto& b : g_eq) b.biq.process(L,R);
+    if (g_excEnabled) exciter(L,R,g_excAmt);
+    stereo_width(L,R,g_stereoWidth);
+    if (g_nr.enabled) g_nr.process(L,R);
+    if (g_reverb.mix>0.001f) g_reverb.process(L,R);
+    // çıkışa yazmadan dither/shaping
+    g_dither.process(L,R);
+    // downsample (over>1 ise örnek atla)
+    if (over==1){
+      outF[i*ch+0] = L; if (ch>1) outF[i*ch+1] = R;
+    } else if (i%over==0){
+      int o = (i/over)*ch;
+      outF[o+0] = L; if (ch>1) outF[o+1] = R;
+    }
   }
 }
 
@@ -102,7 +85,6 @@ extern "C" {
 
 int ae_start(int sample_rate, int block_size){
   if (g_running.load()) return 0;
-
   if (ma_context_init(NULL, 0, NULL, &g_ctx) != MA_SUCCESS) return -1;
 
   ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -119,27 +101,21 @@ int ae_start(int sample_rate, int block_size){
         cfg.playback.pDeviceID = &pPlaybackInfos[g_deviceIndex].id;
     }
   }
-
   if (ma_device_init(&g_ctx, &cfg, &g_dev) != MA_SUCCESS) {
-    ma_context_uninit(&g_ctx);
-    return -2;
+    ma_context_uninit(&g_ctx); return -2;
   }
 
-  // defaults
+  // EQ varsayılan frekanslar
   {
     std::lock_guard<std::mutex> lk(g_mtx);
+    float freqs[10] = {32,64,125,250,500,1000,2000,4000,8000,16000};
+    for(int i=0;i<10;i++){ g_eq[i].f=freqs[i]; g_eq[i].g=0; g_eq[i].q=1.0f; }
     int fsEff = sample_rate * (g_power==1?1:g_over);
-    if (g_eq[0].f < 20) {
-      // init bands
-      float freqs[10] = {32,64,125,250,500,1000,2000,4000,8000,16000};
-      for(int i=0;i<10;i++){ g_eq[i].f=freqs[i]; g_eq[i].g=0; g_eq[i].q=1.0f; }
-    }
     rebuild_filters(fsEff);
   }
 
   if (ma_device_start(&g_dev) != MA_SUCCESS) {
-    ma_device_uninit(&g_dev); ma_context_uninit(&g_ctx);
-    return -3;
+    ma_device_uninit(&g_dev); ma_context_uninit(&g_ctx); return -3;
   }
   g_running.store(true);
   return 0;
@@ -170,7 +146,7 @@ int ae_get_device_name(int index, uint8_t* out_utf8, int max_len){
   std::string name = pPlaybackInfos[index].name ? pPlaybackInfos[index].name : "Device";
   ma_context_uninit(&g_ctx);
   int n = (int)std::min<size_t>(name.size(), max_len);
-  memcpy(out_utf8, name.data(), n);
+  std::memcpy(out_utf8, name.data(), n);
   return n;
 }
 
@@ -186,13 +162,13 @@ void ae_set_eq(int idx, float f, float g, float q){
   }
 }
 
-void ae_set_stereo_width(float w){ std::lock_guard<std::mutex> lk(g_mtx); g_stereoWidth = clamp_val(w,0.f,1.f); }
+void ae_set_stereo_width(float w){ std::lock_guard<std::mutex> lk(g_mtx); g_stereoWidth = std::clamp(w,0.f,1.f); }
 void ae_set_reverb(float mix,float pre,float dec,float dam){
   std::lock_guard<std::mutex> lk(g_mtx);
-  g_reverb.mix = mix; g_reverb.pre=pre; g_reverb.decay=dec; g_reverb.damping=dam;
+  g_reverb.mix = std::clamp(mix,0.f,1.f); g_reverb.pre=pre; g_reverb.decay=std::max(0.f,dec); g_reverb.damping=std::clamp(dam,0.f,0.99f);
 }
-void ae_set_nr(uint8_t en,float s){ std::lock_guard<std::mutex> lk(g_mtx); g_nrEnabled = en!=0; g_nrStrength=s; }
-void ae_set_exciter(uint8_t en,float amt){ std::lock_guard<std::mutex> lk(g_mtx); g_excEnabled = en!=0; g_excAmt = amt; }
+void ae_set_nr(uint8_t en,float s){ std::lock_guard<std::mutex> lk(g_mtx); g_nr.enabled = en!=0; g_nr.strength=std::clamp(s,0.f,1.f); }
+void ae_set_exciter(uint8_t en,float amt){ std::lock_guard<std::mutex> lk(g_mtx); g_excEnabled = en!=0; g_excAmt = std::clamp(amt,0.f,1.f); }
 void ae_set_oversample(int f){
   std::lock_guard<std::mutex> lk(g_mtx); g_over = (f==4?4:(f==2?2:1));
   if (g_running.load()) rebuild_filters(g_dev.sampleRate * (g_power==1?1:g_over));
