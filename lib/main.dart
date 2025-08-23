@@ -1,250 +1,205 @@
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'ffi/audio_engine.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../ffi/audio_engine.dart';
 
-void main() => runApp(const MyApp());
-
-const Color _bg = Color(0xFFf7f4ef); // soft beige
-const Color _accent = Color(0xFFcfeefc); // ice blue
-
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = ThemeData(
-      brightness: Brightness.light,
-      scaffoldBackgroundColor: _bg,
-      primaryColor: _accent,
-      cardColor: Colors.white,
-      appBarTheme: const AppBarTheme(backgroundColor: _accent, foregroundColor: Colors.black, elevation: 0),
-    );
-
-    return MaterialApp(
-      title: 'Audio Studio',
-      theme: theme,
-      home: const HomePage(),
-    );
-  }
+class AudioPanel extends StatefulWidget {
+  const AudioPanel({super.key});
+  @override State<AudioPanel> createState()=>_AudioPanelState();
 }
 
-// retained typedefs (not used after switching to per-band controls)
+class _AudioPanelState extends State<AudioPanel>{
+  final engine = AudioEngineFFI();
+  bool running=false;
+  int oversample=2;
+  bool dither=true, noiseShape=true;
+  int powerMode=0; // 0 AB, 1 H
+  double stereo=0.2, exciterAmt=0.2, nrStrength=0.3;
+  bool exciter=true, nr=true;
+  List<double> gains = List.filled(10,0);
+  List<double> qs = List.filled(10,1.0);
+  final freqs=[32.0,64,125,250,500,1000,2000,4000,8000,16000];
 
-class HomePage extends StatefulWidget {
-  const HomePage({super.key});
-
-  @override
-  State<HomePage> createState() => _HomePageState();
-}
-
-class _HomePageState extends State<HomePage> {
-  late final AudioEngineBase engine;
-  bool running = false;
-  double stereoWidth = 0.5;
-  bool nrEnabled = false;
-  double nrStrength = 0.3;
-  int oversample = 1;
-  bool dither = false;
-  bool noiseShaping = false;
-  int powerMode = 0; // 0 = Class AB, 1 = Class H
-  int selectedDevice = 0;
-  List<String> devices = [];
-
-  final List<double> bandFreqs = [32,64,125,250,500,1000,2000,4000,8000,16000];
-  final List<double> bandGains = List.filled(10, 0.0);
-  final List<double> bandQs = List.filled(10, 1.0);
-
-  late final List<TextEditingController> _qControllers;
-
-  int? activeBand;
-  late final TextEditingController _freqController;
-  late final TextEditingController _gainController;
-  late final TextEditingController _qController;
+  List<String> devices=[];
+  int selDev=-1;
 
   @override
   void initState(){
     super.initState();
-    engine = createAudioEngine();
-    try { devices = engine.listOutputDevices(); } catch(_) { devices = ['Default']; }
-    _freqController = TextEditingController();
-    _gainController = TextEditingController();
-    _qController = TextEditingController();
-  _qControllers = List.generate(bandQs.length, (i) => TextEditingController(text: bandQs[i].toStringAsFixed(2)));
+    _loadPrefs();
+    devices = engine.listOutputDevices();
   }
 
-  @override
-  void dispose(){
-    _freqController.dispose();
-    _gainController.dispose();
-  _qController.dispose();
-  for(final c in _qControllers) { c.dispose(); }
-    super.dispose();
+  Future<void> _loadPrefs() async{
+    final sp = await SharedPreferences.getInstance();
+    powerMode = sp.getInt('power')??0;
+    oversample = sp.getInt('over')??2;
+    dither = sp.getBool('dither')??true;
+    noiseShape = sp.getBool('nshape')??true;
+    stereo = sp.getDouble('stereo')??0.2;
+    exciter = sp.getBool('exc')??true; exciterAmt=sp.getDouble('excAmt')??0.2;
+    nr = sp.getBool('nr')??true; nrStrength=sp.getDouble('nrStr')??0.3;
+    gains = List<double>.from(sp.getStringList('gains')?.map(double.parse)??List.filled(10,0));
+    qs    = List<double>.from(sp.getStringList('qs')?.map(double.parse)??List.filled(10,1.0));
+    setState((){});
   }
 
-  // Frequency and gain are read-only in this UI mode (Moondrop-like). Q is editable below.
-
-  void _updateBandQ(int i, double q){
-    final v = q.clamp(0.3, 6.0);
-    bandQs[i] = v;
-    _qController.text = bandQs[i].toStringAsFixed(2);
-    try { engine.setEqBand(i, freq: bandFreqs[i], gainDb: bandGains[i], q: bandQs[i]); } catch(_){}
+  Future<void> _savePrefs() async{
+    final sp = await SharedPreferences.getInstance();
+    await sp.setInt('power', powerMode);
+    await sp.setInt('over', oversample);
+    await sp.setBool('dither', dither);
+    await sp.setBool('nshape', noiseShape);
+    await sp.setDouble('stereo', stereo);
+    await sp.setBool('exc', exciter); await sp.setDouble('excAmt', exciterAmt);
+    await sp.setBool('nr', nr); await sp.setDouble('nrStr', nrStrength);
+    await sp.setStringList('gains', gains.map((e)=>e.toString()).toList());
+    await sp.setStringList('qs', qs.map((e)=>e.toString()).toList());
   }
 
-  void _toggleStart(){
-    setState((){
-      if(!running){
-        final r = engine.start(sampleRate:48000, blockSize:256);
-        running = r==0;
-      } else {
-        engine.stop();
-        running = false;
+  Future<void> _toggle() async{
+    setState(()=>running=!running);
+    if(running){
+      if(selDev>=0) engine.setDeviceIndex(selDev);
+      engine.setPowerMode(powerMode);
+      engine.setOversample(oversample);
+      engine.setDither(dither: dither, noiseShaping: noiseShape);
+      engine.setStereoWidth(stereo);
+      engine.setNoiseReduction(enabled: nr, strength: nrStrength);
+      engine.setExciter(enabled: exciter, amount: exciterAmt);
+      for(int i=0;i<10;i++){
+        engine.setEqBand(i, freq: freqs[i], gainDb: gains[i], q: qs[i]);
       }
-    });
+      engine.start(sampleRate: 48000, blockSize: 256);
+      _savePrefs();
+    } else {
+      engine.stop();
+    }
   }
+
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Audio Studio')),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1000),
-          child: SingleChildScrollView(
-            child: Padding(
-              padding: const EdgeInsets.all(20.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Card(
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                    elevation: 6,
-                    child: Padding(
-                      padding: const EdgeInsets.all(20.0),
-                      child: Column(children:[
-                        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children:[
-                          ElevatedButton.icon(onPressed: _toggleStart, style: ElevatedButton.styleFrom(backgroundColor: _accent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))), icon: Icon(running?Icons.stop:Icons.play_arrow, color: Colors.black), label: Text(running? 'Stop':'Start', style: const TextStyle(color: Colors.black))),
-                          Row(children:[
-                            const Text('Output:'), const SizedBox(width:8),
-                            DropdownButton<int>(value: selectedDevice, items: List.generate(devices.length, (i) => DropdownMenuItem(value:i, child: Text(devices[i]))), onChanged: (v){ if(v!=null){ setState(()=>selectedDevice=v); try{ engine.setDeviceIndex(v);}catch(_){ } } }),
-                          ])
-                        ]),
-
-                        const SizedBox(height:12),
-                        Text('Moondrop-style: graph is read-only; edit per-band Q values below. Build and run as a local app for Windows for native DSP.', style: TextStyle(color: Colors.grey[700])),
-                        const SizedBox(height:12),
-
-                        EQGraph(freqs: bandFreqs, gains: bandGains),
-
-                        const SizedBox(height:12),
-                        // Per-band Q editors
-                        GridView.count(
-                          crossAxisCount: 3,
-                          shrinkWrap: true,
-                          physics: const NeverScrollableScrollPhysics(),
-                          childAspectRatio: 2.2,
-                          children: List.generate(bandFreqs.length, (i) {
-                            final freq = bandFreqs[i];
-                            final gain = bandGains[i];
-                            return Card(
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                              child: Padding(
-                                padding: const EdgeInsets.all(8.0),
-                                child: Row(children:[
-                                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children:[Text('${freq.toStringAsFixed(0)} Hz', style: const TextStyle(fontSize:12)), Text('${gain.toStringAsFixed(1)} dB', style: const TextStyle(fontSize:12, color: Colors.black54))])),
-                                  const SizedBox(width:8),
-                                  SizedBox(width:64, child: TextField(controller: _qControllers[i], keyboardType: TextInputType.numberWithOptions(decimal: true), onSubmitted: (t){ final v = double.tryParse(t); if(v!=null){ setState(()=>_updateBandQ(i, v)); _qControllers[i].text = bandQs[i].toStringAsFixed(2); } }, decoration: const InputDecoration(labelText: 'Q', isDense: true)))
-                                ]),
-                              ),
-                            );
-                          }),
-                        ),
-
-                        const SizedBox(height:12),
-                        Wrap(spacing:12, runSpacing:12, children:[
-                          Card(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), child: Padding(padding: const EdgeInsets.all(10), child: Column(children:[ const Text('Stereo Width'), Slider(value: stereoWidth, min:0, max:1, onChanged:(v){ setState(()=>stereoWidth=v); try{ engine.setStereoWidth(v); } catch(_){ } }) ]))),
-
-                          Card(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), child: Padding(padding: const EdgeInsets.all(10), child: Column(children:[ Row(children:[ const Text('Noise Reduction'), Switch(value: nrEnabled, onChanged:(v){ setState(()=>nrEnabled=v); try{ engine.setNoiseReduction(enabled:v, strength:nrStrength); } catch(_){ } }) ]), if(nrEnabled) Slider(value: nrStrength, min:0, max:1, onChanged:(v){ setState(()=>nrStrength=v); try{ engine.setNoiseReduction(enabled:nrEnabled, strength:v); } catch(_){ } }) ]))),
-
-                          Card(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), child: Padding(padding: const EdgeInsets.all(10), child: Column(children:[ Row(children:[ const Text('Oversample'), SizedBox(width:8), DropdownButton<int>(value: oversample, items: [1,2,4].map((e)=>DropdownMenuItem(value:e, child: Text('x$e'))).toList(), onChanged:(v){ if(v!=null){ setState(()=>oversample=v); try{ engine.setOversample(v); } catch(_){ } } }) ]), Row(children:[ Checkbox(value: dither, onChanged:(v){ setState(()=>dither=v!); try{ engine.setDither(dither:dither, noiseShaping:noiseShaping); } catch(_){ } }), const Text('Dither'), const SizedBox(width:8), Checkbox(value: noiseShaping, onChanged:(v){ setState(()=>noiseShaping=v!); try{ engine.setDither(dither:dither, noiseShaping:noiseShaping); } catch(_){ } }), const Text('Noise-shaping') ]) ]))),
-
-                          Card(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), child: Padding(padding: const EdgeInsets.all(10), child: Column(children:[ const Text('Power Mode'), Row(children:[ Expanded(child: DropdownButton<int>(value: powerMode, items: const [DropdownMenuItem(value:0, child: Text('Class AB')), DropdownMenuItem(value:1, child: Text('Class H'))], onChanged: (v){ if(v!=null){ setState(()=>powerMode=v); try{ engine.setPowerMode(v); } catch(_){ } } })), ]) ]))),
-                        ])
-
-                      ])
-                    ),
-                  ),
-                  const SizedBox(height:20),
-                  Text('Moondrop-style: edit per-band Q below the read-only graph.', style: TextStyle(color: Colors.grey[700])),
+  Widget build(BuildContext context){
+    final theme = Theme.of(context);
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        _card(
+          title: "Çıkış Cihazı",
+          child: Row(children: [
+            Expanded(child: DropdownButton<int>(
+              value: selDev>=0?selDev:null,
+              hint: const Text("Cihaz seç"),
+              items: [for(int i=0;i<devices.length;i++) DropdownMenuItem(value:i, child: Text(devices[i]))],
+              onChanged: running?null:(v){ setState(()=>selDev=v??-1); },
+            )),
+            const SizedBox(width:12),
+            FilledButton(
+              onPressed: _toggle,
+              child: Text(running ? "Durdur" : "Başlat"),
+            )
+          ]),
+        ),
+        _card(
+          title: "Güç Modu & Örnekleme",
+          child: Column(children: [
+            Row(children:[
+              const Text("Power Mode: "),
+              const SizedBox(width:8),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value:0,label:Text("Class AB")),
+                  ButtonSegment(value:1,label:Text("Class H")),
                 ],
+                selected: {powerMode},
+                onSelectionChanged: (s){ setState(()=>powerMode=s.first); if(running) engine.setPowerMode(powerMode); _savePrefs(); },
               ),
-            ),
+            ]),
+            const SizedBox(height:8),
+            Row(children:[
+              const Text("Oversampling"),
+              const SizedBox(width:8),
+              DropdownButton<int>(
+                value: oversample,
+                items: const [
+                  DropdownMenuItem(value:1, child: Text("x1")),
+                  DropdownMenuItem(value:2, child: Text("x2")),
+                  DropdownMenuItem(value:4, child: Text("x4")),
+                ],
+                onChanged: (v){ setState(()=>oversample=v??1); if(running) engine.setOversample(oversample); _savePrefs(); },
+              ),
+              const Spacer(),
+              const Text("Dither"), Switch(value:dither,onChanged:(v){ setState(()=>dither=v); if(running) engine.setDither(dither:dither, noiseShaping: noiseShape); _savePrefs(); }),
+              const SizedBox(width:8),
+              const Text("Noise shaping"), Switch(value:noiseShape,onChanged:(v){ setState(()=>noiseShape=v); if(running) engine.setDither(dither:dither, noiseShaping: noiseShape); _savePrefs(); }),
+            ])
+          ]),
+        ),
+        _card(
+          title: "Stereo Genişletme",
+          child: _slider("Width", stereo, (v){ setState(()=>stereo=v); if(running) engine.setStereoWidth(v); _savePrefs();}),
+        ),
+        _card(
+          title: "Reverb",
+          child: Column(children:[
+            _slider("Mix", 0.12, (v)=>engine.setReverb(mix:v, preDelay:0, decay:1.3, damping:0.2), valueOverride: null),
+          ]),
+        ),
+        _card(
+          title: "Noise Reduction & DSEE Exciter",
+          child: Column(children:[
+            Row(children:[
+              const Text("NR"), Switch(value:nr,onChanged:(v){ setState(()=>nr=v); if(running) engine.setNoiseReduction(enabled:nr,strength:nrStrength); _savePrefs(); }),
+              Expanded(child:_slider("Strength", nrStrength, (v){ setState(()=>nrStrength=v); if(running) engine.setNoiseReduction(enabled:nr,strength:v); _savePrefs(); })),
+            ]),
+            Row(children:[
+              const Text("Exciter"), Switch(value:exciter,onChanged:(v){ setState(()=>exciter=v); if(running) engine.setExciter(enabled:exciter,amount:exciterAmt); _savePrefs(); }),
+              Expanded(child:_slider("Amount", exciterAmt, (v){ setState(()=>exciterAmt=v); if(running) engine.setExciter(enabled:exciter,amount:v); _savePrefs(); })),
+            ]),
+          ]),
+        ),
+        _card(
+          title: "10-Bant EQ (Gain & Q)",
+          child: Column(
+            children: List.generate(10, (i)=>Row(children:[
+              SizedBox(width:64, child: Text("${freqs[i].toInt()} Hz")),
+              Expanded(child:_slider("Gain", gains[i], (v){ setState(()=>gains[i]=v); if(running) engine.setEqBand(i, freq: freqs[i], gainDb: v, q: qs[i]); _savePrefs(); }, min:-12,max:12)),
+              const SizedBox(width:8),
+              Expanded(child:_slider("Q", qs[i], (v){ setState(()=>qs[i]=v); if(running) engine.setEqBand(i, freq: freqs[i], gainDb: gains[i], q: v); _savePrefs(); }, min:0.3,max:5)),
+            ])),
           ),
         ),
-      ),
+      ],
     );
   }
-}
 
-class EQGraph extends StatelessWidget {
-  final List<double> freqs;
-  final List<double> gains;
-
-  const EQGraph({super.key, required this.freqs, required this.gains});
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(builder: (ctx, constraints) {
-      final w = constraints.maxWidth;
-      final h = 220.0;
-      return SizedBox(
-        width: w,
-        height: h,
-        child: CustomPaint(
-          size: Size(w, h),
-          painter: _EQPainter(freqs: freqs, gains: gains),
-        ),
-      );
-    });
-  }
-}
-
-class _EQPainter extends CustomPainter {
-  final List<double> freqs; final List<double> gains;
-  _EQPainter({required this.freqs, required this.gains});
-
-  double _freqToX(double freq, double width){
-    final fmin = 20.0, fmax = 20000.0;
-    final lf = math.log(freq);
-    final lmin = math.log(fmin);
-    final lmax = math.log(fmax);
-    return ((lf - lmin)/(lmax - lmin)) * width;
+  Widget _card({required String title, required Widget child}){
+    return Container(
+      margin: const EdgeInsets.only(bottom:16),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(begin:Alignment.topLeft,end:Alignment.bottomRight,colors:[Colors.white, Color(0xFFF5F5F5)]),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [BoxShadow(color: Colors.black12, blurRadius:18, offset: Offset(0,4))],
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children:[
+        Text(title, style: const TextStyle(fontSize:16,fontWeight:FontWeight.w600,color: Color(0xFF2D2D2D))),
+        const SizedBox(height:12),
+        child
+      ]),
+    );
   }
 
-  double _dbToY(double db, double height){
-    return (1 - ((db + 12)/24)) * height;
+  Widget _slider(String label, double value, void Function(double) onChanged,
+      {double min=0, double max=1, double? valueOverride}){
+    final v = valueOverride ?? value;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children:[
+      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children:[
+        Text(label),
+        Text(v.toStringAsFixed(2), style: const TextStyle(color: Color(0xFF8B7355))),
+      ]),
+      Slider(
+        value: v, min: min, max: max,
+        onChanged: (x){ onChanged(x); },
+      ),
+    ]);
   }
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paintBg = Paint()..color = Colors.white..style = PaintingStyle.fill;
-    final r = RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(12));
-    canvas.drawRRect(r, paintBg);
-
-    final gridPaint = Paint()..color = Colors.grey.withOpacity(0.2)..strokeWidth = 1;
-    for(int i=0;i<5;i++){
-      final y = i*(size.height/4);
-      canvas.drawLine(Offset(0,y), Offset(size.width,y), gridPaint);
-    }
-
-    final path = Path();
-    for(int i=0;i<freqs.length;i++){
-      final x = _freqToX(freqs[i], size.width);
-      final y = _dbToY(gains[i], size.height);
-      if(i==0) path.moveTo(x,y); else path.lineTo(x,y);
-    }
-    final curvePaint = Paint()..shader = LinearGradient(colors:[_accent.withOpacity(0.9), Colors.blueAccent.withOpacity(0.6)]).createShader(Rect.fromLTWH(0,0,size.width,size.height))..style = PaintingStyle.stroke..strokeWidth = 3..strokeCap = StrokeCap.round;
-    canvas.drawPath(path, curvePaint);
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
 }

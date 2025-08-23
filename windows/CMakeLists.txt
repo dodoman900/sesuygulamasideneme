@@ -126,3 +126,29 @@ else()
 endif()
 # Miniaudio tek header; extra link yok.
 # Miniaudio tek header; extra link yok.
+
+# -----------------------------------------------------------------------------
+# Optional: add your own executable target here.
+# This block is a safe, commented template so you can paste or edit sources
+# below without interfering with the existing Flutter/runner targets.
+# Uncomment and adjust the sources, include directories and link libraries
+# as needed when you're ready to build this target.
+#
+# Example usage (uncomment to enable):
+# add_executable(${BINARY_NAME}_custom WIN32
+#   "${CMAKE_CURRENT_SOURCE_DIR}/../some_folder/your_main.cpp"
+# )
+#
+# APPLY_STANDARD_SETTINGS(${BINARY_NAME}_custom)
+# target_include_directories(${BINARY_NAME}_custom PRIVATE
+#   ${CMAKE_CURRENT_SOURCE_DIR}/../some_folder
+# )
+# target_link_libraries(${BINARY_NAME}_custom PRIVATE
+#   flutter
+#   audioengine # if you need the native audioengine shared lib
+# )
+#
+# You can also add target_compile_definitions, target_compile_options,
+# and other per-target settings below the block.
+# -----------------------------------------------------------------------------
+
